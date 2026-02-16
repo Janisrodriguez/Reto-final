@@ -60,11 +60,15 @@ df.describe().show()
 print("\n=== ANÁLISIS DE VALORES NULOS ===")
 
 # Contar nulos por cada columna
-null_counts = df.select([
-    count(when(isnull(c) | isnan(c), c)).alias(c)
-    for c in df.columns
-])
+from pyspark.sql.types import DoubleType, FloatType
 
+numeric_cols = [f.name for f in df.schema.fields if isinstance(f.dataType, (DoubleType, FloatType))]
+non_numeric_cols = [c for c in df.columns if c not in numeric_cols]
+
+null_counts = df.select(
+    *[count(when(isnull(col(c)), 1)).alias(c) for c in non_numeric_cols],
+    *[count(when(isnull(col(c)) | isnan(col(c)), 1)).alias(c) for c in numeric_cols]
+)
 # Convertir a pandas para mejor visualización
 null_df = null_counts.toPandas().T
 null_df.columns = ['null_count']

@@ -29,8 +29,10 @@ wheels/
 
 # Data files
 data/raw/*.csv
+data/raw/*.json
 data/raw/*.parquet
 data/processed/
+data/
 *.log
 
 # MLflow
