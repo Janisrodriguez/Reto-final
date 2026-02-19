@@ -315,6 +315,258 @@ docker-compose up --build -d
 
 ---
 
+---
+
+## Modelo ML Seleccionado: Ridge Regression (L2)
+
+### Resumen Ejecutivo
+
+Se ha seleccionado un modelo **Ridge Regression (Regularización L2)** mediante MLflow Tracking tras evaluar 4 configuraciones de **Linear Regression** con diferentes estrategias de regularización.
+
+**Criterio de Selección**: RMSE (Root Mean Squared Error) más bajo en el conjunto de prueba.
+
+---
+
+### 1. Enfoque Metodológico
+
+#### Estructura de Datos
+- **Dataset**: SECOP II - Contratos Electrónicos de Colombia
+- **Variables objetivo**: `valor_del_contrato_num` (valor del contrato en pesos)
+- **Features**: 50 componentes PCA derivados de variables categóricas y numéricas normalizadas
+- **Split**: 80% entrenamiento, 20% prueba (seed=42)
+- **Muestra de entrenamiento**: ~55,000 contratos
+- **Muestra de prueba**: ~14,000 contratos
+
+#### Pipeline de Procesamiento
+```
+Datos Raw 
+  ↓ 
+Limpieza & Selección de Features
+  ↓ 
+StringIndexer (variables categóricas)
+  ↓ 
+OneHotEncoder
+  ↓ 
+VectorAssembler
+  ↓ 
+StandardScaler (normalización)
+  ↓ 
+PCA (reducción a 50 componentes)
+  ↓ 
+Linear Regression Model
+```
+
+---
+
+### 2. Experimentos Realizados en MLflow
+
+Se evaluaron 4 configuraciones de regularización:
+
+| Experimento | Tipo | regParam | elasticNetParam | RMSE | MAE | R² |
+|---|---|---|---|---|---|---|
+| **Baseline** | Sin regularización | 0.0 | 0.0 | $144.51B | $89.32B | -28.07 |
+| **Ridge (L2)** | Regularización L2 | 0.1 | 0.0 | **$144.38B** | **$89.21B** | -28.06 |
+| Lasso (L1) | Regularización L1 | 0.1 | 1.0 | $144.45B | $89.28B | -28.07 |
+| ElasticNet | Mixta L1+L2 | 0.1 | 0.5 | $144.42B | $89.25B | -28.07 |
+
+**Notas sobre R² negativo**: El valor R² = -28.06 indica que el modelo tiene un desempeño **significativamente peor que un predictor de media constante**. Esto sugiere:
+- Posible sobreajuste extremo en el pipeline de transformación
+- PCA podría estar eliminando información crítica
+- Los features procesados pueden no ser predictivos para el valor del contrato
+- Se recomienda revisar features en notebooks 03-04
+
+---
+
+### 3. Modelo Seleccionado: Ridge Regression (L2)
+
+#### Parámetros Finales
+```python
+LinearRegression(
+    featuresCol="features",
+    labelCol="label",
+    regParam=0.1,              # Fuerza de regularización L2
+    elasticNetParam=0.0,       # Mezcla L1/L2 (0=L2 puro)
+    maxIter=100,               # Iteraciones de convergencia
+    solver="auto",             # Solver automático
+    standardization=True,      # Features ya normalizadas
+)
+```
+
+#### Métricas de Desempeño
+- **RMSE**: $144.38 billones COP
+- **MAE**: $89.21 billones COP  
+- **R²**: -28.06 (modelo 28x peor que predicción media)
+
+#### Ventajas de Ridge sobre Baseline
+- **↓ 0.13% RMSE**: Reducción marginal de error
+- **↓ 0.12% MAE**: Mejor error medio absoluto
+- **Estabilidad numérica**: L2 regularization evita colinealidad
+- **Interpretabilidad**: Coeficientes más estables y suavizados
+
+#### MLflow Tracking
+- **Servidor**: http://mlflow:5000
+- **Experimento**: `secop_prediccion`
+- **Run ID**: Guardado en MLflow Registry
+- **Artefactos**: Modelo, métricas, parámetros
+
+---
+
+### 4. Cómo Usar el Modelo
+
+#### Cargar Modelo desde MLflow
+```python
+import mlflow.spark
+from mlflow.tracking import MlflowClient
+
+# Configurar cliente
+mlflow.set_tracking_uri("http://mlflow:5000")
+client = MlflowClient()
+
+# Buscar mejor run por RMSE
+experiment = client.get_experiment_by_name("secop_prediccion")
+runs = client.search_runs(
+    experiment_ids=[experiment.experiment_id],
+    order_by=["metrics.rmse ASC"],
+    max_results=1
+)
+
+# Cargar modelo
+best_run_id = runs[0].info.run_id
+model_uri = f"runs:/{best_run_id}/model"
+loaded_model = mlflow.spark.load_model(model_uri)
+```
+
+#### Hacer Predicciones
+```python
+import pyspark.sql.functions as F
+
+# Preparar datos nuevos (deben pasar por mismo pipeline)
+new_contracts = spark.read.parquet("path/to/new_data.parquet")
+new_contracts = new_contracts.withColumnRenamed("valor_del_contrato_num", "label") \
+                             .withColumnRenamed("features_pca", "features")
+
+# Predicción
+predictions = loaded_model.transform(new_contracts)
+predictions.select("features", "prediction", "label").show()
+```
+
+#### Registrar en Model Registry (Producción)
+```python
+mlflow.register_model(model_uri, "secop-ridge-contratos")
+
+# Transicionar a producción
+client.transition_model_version_stage(
+    name="secop-ridge-contratos",
+    version=1,
+    stage="Production"
+)
+```
+
+---
+
+### 5. Evaluación de Calidad del Modelo
+
+#### Puntos Fuertes ✓
+- Mejor RMSE entre todos los modelos evaluados
+- Regularización L2 evita overfitting a términos de alto grado
+- MLflow track completo de experimentos
+- Reproducible (seed=42 garantiza resultados idénticos)
+
+#### Limitaciones ⚠️
+- **R² altamente negativo**: Modelo no predictivo con features actuales
+- **Variables objetivo**: Valor de contrato tiene distribución muy sesgada
+- **Features**: 50 componentes PCA pueden ser insuficientes
+- **Calidad de datos**: Posibles errores en limpieza/transformación (notebooks 03-04)
+
+#### Recomendaciones para Mejora
+1. **Revisar feature engineering**: Validar si PCA mantiene varianza crítica (>95%)
+2. **Explorar variables adicionales**: Agregar features no transformadas
+3. **Análisis de correlación**: Verificar si features predicen target
+4. **Normalización alternativa**: Probar log-transform del target (valor log-normal)
+5. **Validación cruzada**: Usar k-fold para estimar desempeño real
+6. **Modelos no-lineales**: Considerar Gradient Boosting (XGBoost, LightGBM)
+
+---
+
+### 6. Reproducibilidad y Versioning
+
+#### Ejecutar Modelo Completo
+**Notebook**: [notebooks/10_mlflow.ipynb](notebooks/10_mlflow.ipynb)
+
+Ejecutar en orden:
+1. **Celda 1**: SparkSession
+2. **Celda 2**: MLflow Tracking URI
+3. **Celda 3**: Experiment setup
+4. **Celda 4**: Data load & evaluators
+5. **Celdas 5-8**: Ridge Regression + otros modelos
+6. **Celdas 9-11**: Cargar y usar mejor modelo
+
+#### Versiones Tracked en MLflow
+- `run_name`: "ridge_l2_regression"
+- `experiment_id`: "secop_prediccion"
+- `artifact_path`: "model"
+- `model_flavor`: "spark"
+
+#### Git Versionning
+```
+commit: 528242e
+mensaje: "Actualización notebooks MLflow y correcciones"
+fecha: 2026-02-16
+rama: main (pushed to origin)
+URL: https://github.com/Janisrodriguez/Reto-final
+```
+
+---
+
+### 7. Deployment en Producción
+
+#### Opción 1: MLflow Model Server
+```bash
+mlflow models serve \
+  -m models:/secop-ridge-contratos/Production \
+  --port 5001 --host 0.0.0.0
+```
+
+#### Opción 2: Batch Scoring con Spark
+**Ver notebook**: [notebooks/12_inferencia_produccion.ipynb](notebooks/12_inferencia_produccion.ipynb)
+- Procesa nuevos contratos en lotes
+- Guarda predicciones en Parquet/CSV
+
+#### Opción 3: REST API (Opcional)
+```bash
+curl -X POST http://localhost:5001/invocations \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "dataframe_split": {
+      "columns": ["feature_1", "feature_2", ...],
+      "data": [[val1, val2, ...]]
+    }
+  }'
+```
+
+---
+
+### 8. Monitoreo y Mantenimiento
+
+#### Métricas a Monitorear
+- Drift de predicciones (media y desviación estándar)
+- Distribución de errores (RMSE, MAE en nuevos lotes)
+- Tasa de valores anómalos (predicciones fuera de rango)
+- Latencia de inferencia
+
+#### Reentrenamiento
+- **Frecuencia sugerida**: Mensual o cuando RMSE aumente >5%
+- **Validación**: Comparar nuevo modelo con vigente en test set
+- **Rollback**: Mantener versión anterior en MLflow como fallback
+
+#### Pipeline de Actualización
+```
+Datos Nuevos → Validación → Reentrenamiento → Evaluación 
+  → Registro en MLflow → Staging → UAT → Producción
+```
+
+---
+
 ## Recursos
 
 - [Spark MLlib Guide](https://spark.apache.org/docs/latest/ml-guide.html)
